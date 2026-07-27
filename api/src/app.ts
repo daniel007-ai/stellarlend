@@ -58,6 +58,7 @@ import insuranceRoutes from './routes/insurance.routes';
 import plannerRoutes from './routes/planner.routes';
 import feeTierRoutes from './routes/fee-tiers.routes';
 import reinvestmentRoutes from './routes/reinvestment.routes';
+import riskScoringRoutes from './controllers/riskScoring.controller';
 
 import compression from 'compression';
 import { errorHandler } from './middleware/errorHandler';
@@ -237,6 +238,7 @@ app.use('/api/disputes', disputeRoutes);
 app.use('/api/credit', creditRoutes);
 app.use('/api/nonce', nonceRoutes);
 app.use('/api/risk', riskEngineRoutes);
+app.use('/api/risk/scoring', riskScoringRoutes);
 app.use('/api/yield-curve', yieldCurveRoutes);
 app.use('/api/rates', rateForecastRoutes);
 app.use('/api/liquidations', liquidationDashboardRoutes);

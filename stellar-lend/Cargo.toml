@@ -16,6 +16,7 @@ members = [
   "contracts/lending-types",
   "contracts/lending-interest",
   "contracts/lending-risk",
+  "contracts/lending-risk-scoring",
   "contracts/safe-math",
   "contracts/math",
   "contracts/stablecoin",
