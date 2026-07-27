@@ -42,6 +42,12 @@ interface AuctionAnalytics {
 
 type BidStrategy = 'earliest_discount' | 'highest_premium' | 'fastest_fill';
 
+interface DutchAuctionPrice {
+  currentPrice: number;
+  discountBps: number;
+  elapsedRatio: number;
+}
+
 export class AuctionBidderService {
   private config: BotConfig;
   private logger: Logger;
@@ -50,6 +56,13 @@ export class AuctionBidderService {
   private results: BidResult[] = [];
   private ws: WebSocket | null = null;
   private watchedAuctions: Map<number, Auction> = new Map();
+  private analyticsData: AuctionAnalytics = {
+    totalAuctions: 0,
+    settledAuctions: 0,
+    avgPremiumBps: 0,
+    avgTimeToFillSecs: 0,
+    totalCollateralLiquidated: 0,
+  };
 
   constructor() {
     this.config = botConfig;
@@ -61,6 +74,7 @@ export class AuctionBidderService {
     this.logger.info('Auction bidder starting', {
       dryRun: this.config.dryRun,
       minProfit: this.config.minProfitThresholdXlm,
+      bidStrategy: this.config.bidStrategy,
     });
 
     this.connectWebSocket();
@@ -131,30 +145,77 @@ export class AuctionBidderService {
     setTimeout(poll, this.config.pollIntervalMs);
   }
 
+  private computeDutchPrice(auction: Auction): DutchAuctionPrice {
+    const now = Math.floor(Date.now() / 1000);
+    if (now >= auction.endTime) {
+      const minPrice = auction.oraclePrice * 0.7;
+      const discountBps = Math.round(((auction.oraclePrice - minPrice) * 10000) / auction.oraclePrice);
+      return { currentPrice: Math.floor(minPrice), discountBps, elapsedRatio: 1.0 };
+    }
+
+    const elapsed = now - auction.startTime;
+    const duration = auction.endTime - auction.startTime;
+    const elapsedRatio = duration > 0 ? elapsed / duration : 0;
+
+    const minPrice = auction.oraclePrice * 0.7;
+    const priceRange = auction.oraclePrice - minPrice;
+    const priceDrop = priceRange * elapsedRatio;
+    const currentPrice = auction.oraclePrice - priceDrop;
+    const discountBps = Math.round((priceDrop * 10000) / auction.oraclePrice);
+
+    return { currentPrice: Math.floor(currentPrice), discountBps, elapsedRatio };
+  }
+
   private handleAuctionUpdate(auctions: Auction[]): void {
+    const profitableAuctions: Array<{ auction: Auction; score: number }> = [];
+
     for (const auction of auctions) {
       if (auction.status !== 'Active') {
         this.watchedAuctions.delete(auction.id);
         continue;
       }
 
+      const computed = this.computeDutchPrice(auction);
+      auction.currentPrice = computed.currentPrice;
       this.watchedAuctions.set(auction.id, auction);
 
-      const discountBps = this.calculateDiscountBps(auction);
       const profitPotential = this.estimateProfit(auction);
 
       if (
-        discountBps >= this.config.minDiscountBps &&
+        computed.discountBps >= this.config.minDiscountBps &&
         profitPotential >= this.config.minProfitThresholdXlm * 10_000_000
       ) {
+        const score = this.scoreAuction(auction, computed);
+        profitableAuctions.push({ auction, score });
+
         this.logger.info('Profitable auction detected', {
           auctionId: auction.id,
-          discountBps,
+          discountBps: computed.discountBps,
           currentPrice: auction.currentPrice,
           profitPotential,
+          strategy: this.config.bidStrategy,
         });
+      }
+    }
+
+    if (profitableAuctions.length > 0) {
+      profitableAuctions.sort((a, b) => b.score - a.score);
+      for (const { auction } of profitableAuctions) {
         this.placeBid(auction);
       }
+    }
+  }
+
+  private scoreAuction(auction: Auction, computed: DutchAuctionPrice): number {
+    switch (this.config.bidStrategy) {
+      case 'earliest_discount':
+        return computed.discountBps * (1 - computed.elapsedRatio);
+      case 'highest_premium':
+        return computed.discountBps;
+      case 'fastest_fill':
+        return (1 - computed.elapsedRatio) * 10000;
+      default:
+        return computed.discountBps;
     }
   }
 
@@ -164,10 +225,8 @@ export class AuctionBidderService {
   }
 
   private estimateProfit(auction: Auction): number {
-    const collateralValueAtOracle = (auction.collateralAmount * auction.oraclePrice) / 10_000;
     const collateralValueAtCurrent = (auction.collateralAmount * auction.currentPrice) / 10_000;
-    const debtRepay = auction.debtAmount;
-    return collateralValueAtCurrent - debtRepay;
+    return collateralValueAtCurrent - auction.debtAmount;
   }
 
   private async placeBid(auction: Auction): Promise<void> {
@@ -176,32 +235,39 @@ export class AuctionBidderService {
     }
 
     this.activeBids++;
-    const maxRepay = Math.floor(auction.debtAmount * 0.5);
+    const maxRepay = Math.min(
+      Math.floor(auction.debtAmount * 0.5),
+      this.config.maxAuctionBidAmount
+    );
+
+    const computed = this.computeDutchPrice(auction);
+    const collateralEstimate = Math.floor(
+      (maxRepay * computed.currentPrice) / auction.oraclePrice
+    );
 
     this.logger.info('Placing auction bid', {
       auctionId: auction.id,
       maxRepay,
-      currentPrice: auction.currentPrice,
+      currentPrice: computed.currentPrice,
+      collateralEstimate,
+      strategy: this.config.bidStrategy,
     });
 
     if (this.config.dryRun) {
       this.logger.info('DRY RUN - Would bid on auction', {
         auctionId: auction.id,
-        estimatedCollateral: Math.floor(
-          (maxRepay * auction.currentPrice) / auction.oraclePrice
-        ),
+        estimatedCollateral: collateralEstimate,
       });
 
       this.results.push({
         auctionId: auction.id,
         success: true,
-        collateralReceived: Math.floor(
-          (maxRepay * auction.currentPrice) / auction.oraclePrice
-        ),
+        collateralReceived: collateralEstimate,
         debtRepaid: maxRepay,
-        premiumBps: this.calculateDiscountBps(auction),
+        premiumBps: computed.discountBps,
         timestamp: Date.now(),
       });
+      this.updateAnalytics(true, computed.discountBps, 0, collateralEstimate);
       this.activeBids--;
       return;
     }
@@ -211,7 +277,8 @@ export class AuctionBidderService {
         `${this.config.apiBaseUrl}/auctions/bid`,
         {
           auctionId: auction.id,
-          debtRepayAmount: maxRepay,
+          bidder: this.config.botPublicKey,
+          repayAmount: maxRepay.toString(),
         },
         { timeout: 30000 }
       );
@@ -220,15 +287,18 @@ export class AuctionBidderService {
         auctionId: auction.id,
         success: true,
         txHash: res.data?.txHash,
-        collateralReceived: res.data?.collateralReceived,
+        collateralReceived: res.data?.collateralReceived ? parseFloat(res.data.collateralReceived) : collateralEstimate,
         debtRepaid: maxRepay,
-        premiumBps: this.calculateDiscountBps(auction),
+        premiumBps: computed.discountBps,
         timestamp: Date.now(),
       });
+
+      this.updateAnalytics(true, computed.discountBps, 0, collateralEstimate);
 
       this.logger.info('Auction bid successful', {
         auctionId: auction.id,
         txHash: res.data?.txHash,
+        collateralReceived: res.data?.collateralReceived,
       });
     } catch (err: any) {
       this.results.push({
@@ -243,6 +313,20 @@ export class AuctionBidderService {
       });
     } finally {
       this.activeBids--;
+    }
+  }
+
+  private updateAnalytics(success: boolean, premiumBps: number, timeToFillSecs: number, collateralLiquidated: number): void {
+    if (!this.config.analyticsEnabled) return;
+
+    this.analyticsData.totalAuctions++;
+    if (success) {
+      this.analyticsData.settledAuctions++;
+      const totalPremium = this.analyticsData.avgPremiumBps * (this.analyticsData.settledAuctions - 1) + premiumBps;
+      this.analyticsData.avgPremiumBps = Math.round(totalPremium / this.analyticsData.settledAuctions);
+      const totalTime = this.analyticsData.avgTimeToFillSecs * (this.analyticsData.settledAuctions - 1) + timeToFillSecs;
+      this.analyticsData.avgTimeToFillSecs = Math.round(totalTime / this.analyticsData.settledAuctions);
+      this.analyticsData.totalCollateralLiquidated += collateralLiquidated;
     }
   }
 
@@ -267,6 +351,10 @@ export class AuctionBidderService {
         0
       ),
     };
+  }
+
+  public getAnalytics(): AuctionAnalytics {
+    return { ...this.analyticsData };
   }
 
   public getResults(): BidResult[] {
