@@ -1,6 +1,9 @@
 #![cfg(test)]
-use crate::{AutoCompoundVault, AutoCompoundVaultClient, VaultConfig, VaultError};
-use soroban_sdk::{testutils::Address as _, Address, Env};
+use crate::{
+    AutoCompoundVault, AutoCompoundVaultClient, CompoundSchedule, PoolApy, VaultConfig, VaultError,
+    YieldStrategy,
+};
+use soroban_sdk::{testutils::Address as _, vec, Address, Env, Vec};
 
 fn setup() -> (Env, Address, Address, AutoCompoundVaultClient<'static>) {
     let env = Env::default();
@@ -35,6 +38,9 @@ fn test_initialize() {
     assert!(!config.deposit_paused);
     assert!(!config.withdraw_paused);
     assert!(config.active);
+
+    let strategy = client.get_yield_strategy();
+    assert_eq!(strategy, YieldStrategy::Moderate);
 }
 
 #[test]
@@ -131,4 +137,253 @@ fn test_invalid_config_fees() {
     };
     let result = client.try_set_config(&admin, &bad_config);
     assert_eq!(result, Err(Ok(VaultError::PerformanceFeeExceedsMax)));
+}
+
+#[test]
+fn test_set_yield_strategy() {
+    let (_env, admin, _share_token, client) = setup();
+
+    client.set_yield_strategy(&admin, &YieldStrategy::Conservative);
+    let strategy = client.get_yield_strategy();
+    assert_eq!(strategy, YieldStrategy::Conservative);
+
+    client.set_yield_strategy(&admin, &YieldStrategy::Aggressive);
+    let strategy = client.get_yield_strategy();
+    assert_eq!(strategy, YieldStrategy::Aggressive);
+
+    client.set_yield_strategy(&admin, &YieldStrategy::Moderate);
+    let strategy = client.get_yield_strategy();
+    assert_eq!(strategy, YieldStrategy::Moderate);
+}
+
+#[test]
+fn test_set_yield_strategy_unauthorized() {
+    let (env, _admin, _share_token, client) = setup();
+    env.mock_all_auths_allowing_non_root_auth();
+    let hacker = Address::generate(&env);
+
+    let result = client.try_set_yield_strategy(&hacker, &YieldStrategy::Conservative);
+    assert_eq!(result, Err(Ok(VaultError::Unauthorized)));
+}
+
+#[test]
+fn test_set_pool_apys() {
+    let (env, admin, _share_token, client) = setup();
+    let pool1 = Address::generate(&env);
+    let pool2 = Address::generate(&env);
+    let pool3 = Address::generate(&env);
+
+    let pool_apys: Vec<PoolApy> = vec![
+        &env,
+        PoolApy {
+            pool: pool1.clone(),
+            apy_bps: 500,
+            risk_score: 100,
+        },
+        PoolApy {
+            pool: pool2.clone(),
+            apy_bps: 800,
+            risk_score: 300,
+        },
+        PoolApy {
+            pool: pool3.clone(),
+            apy_bps: 1200,
+            risk_score: 700,
+        },
+    ];
+
+    client.set_pool_apys(&admin, &pool_apys);
+    let stored = client.get_pool_apys();
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored.get(0).unwrap().apy_bps, 500);
+    assert_eq!(stored.get(2).unwrap().apy_bps, 1200);
+}
+
+#[test]
+fn test_select_best_pool_conservative() {
+    let (env, admin, _share_token, client) = setup();
+    let pool1 = Address::generate(&env);
+    let pool2 = Address::generate(&env);
+    let pool3 = Address::generate(&env);
+
+    let pool_apys: Vec<PoolApy> = vec![
+        &env,
+        PoolApy {
+            pool: pool1.clone(),
+            apy_bps: 1000,
+            risk_score: 700,
+        },
+        PoolApy {
+            pool: pool2.clone(),
+            apy_bps: 500,
+            risk_score: 100,
+        },
+        PoolApy {
+            pool: pool3.clone(),
+            apy_bps: 300,
+            risk_score: 50,
+        },
+    ];
+
+    client.set_pool_apys(&admin, &pool_apys);
+    client.set_yield_strategy(&admin, &YieldStrategy::Conservative);
+
+    let result = client.select_best_pool();
+    assert_eq!(result, pool2);
+}
+
+#[test]
+fn test_select_best_pool_aggressive() {
+    let (env, admin, _share_token, client) = setup();
+    let pool1 = Address::generate(&env);
+    let pool2 = Address::generate(&env);
+    let pool3 = Address::generate(&env);
+
+    let pool_apys: Vec<PoolApy> = vec![
+        &env,
+        PoolApy {
+            pool: pool1.clone(),
+            apy_bps: 1000,
+            risk_score: 700,
+        },
+        PoolApy {
+            pool: pool2.clone(),
+            apy_bps: 500,
+            risk_score: 100,
+        },
+        PoolApy {
+            pool: pool3.clone(),
+            apy_bps: 1500,
+            risk_score: 900,
+        },
+    ];
+
+    client.set_pool_apys(&admin, &pool_apys);
+    client.set_yield_strategy(&admin, &YieldStrategy::Aggressive);
+
+    let result = client.select_best_pool();
+    assert_eq!(result, pool3);
+}
+
+#[test]
+fn test_compound_schedule_initial() {
+    let (env, _admin, _share_token, client) = setup();
+    let schedule = client.get_compound_schedule();
+    assert!(schedule.can_compound);
+    assert!(schedule.estimated_gas_stroops > 0);
+}
+
+#[test]
+fn test_apy_snapshot_initial() {
+    let (_env, _admin, _share_token, client) = setup();
+    let snapshot = client.get_apy_snapshot();
+    assert_eq!(snapshot.apy_base, 0);
+    assert_eq!(snapshot.apy_compounded, 0);
+    assert_eq!(snapshot.apy_boost_bps, 0);
+    assert_eq!(snapshot.compound_count, 0);
+}
+
+#[test]
+fn test_deposit_and_withdraw() {
+    let (_env, _admin, _share_token, client) = setup();
+    let user = Address::generate(&_env);
+
+    let shares = client.deposit(&user, &1000, &0);
+    assert_eq!(shares, 1000);
+
+    let price = client.get_share_price();
+    assert_eq!(price, 1_000_000_000);
+
+    let assets = client.withdraw(&user, &500, &0);
+    assert_eq!(assets, 500);
+}
+
+#[test]
+fn test_deposit_min_shares_slippage() {
+    let (_env, _admin, _share_token, client) = setup();
+    let user = Address::generate(&_env);
+
+    let result = client.try_deposit(&user, &1000, &1001);
+    assert_eq!(result, Err(Ok(VaultError::SlippageExceeded)));
+}
+
+#[test]
+fn test_withdraw_excessive_shares() {
+    let (_env, _admin, _share_token, client) = setup();
+    let user = Address::generate(&_env);
+
+    let result = client.try_withdraw(&user, &1, &0);
+    assert_eq!(result, Err(Ok(VaultError::InsufficientShares)));
+}
+
+#[test]
+fn test_harvest_with_rewards() {
+    let (_env, _admin, _share_token, client) = setup();
+    let user = Address::generate(&_env);
+    let caller = Address::generate(&_env);
+
+    client.deposit(&user, &1_000_000, &0);
+
+    let rewards = client.harvest(&caller, &0);
+    assert!(rewards > 0);
+
+    let snapshot = client.get_vault_snapshot();
+    assert!(snapshot.total_assets > 1_000_000);
+}
+
+#[test]
+fn test_auto_compound_no_pools() {
+    let (_env, _admin, _share_token, client) = setup();
+    let caller = Address::generate(&_env);
+
+    let result = client.try_auto_compound(&caller, &0);
+    assert_eq!(result, Err(Ok(VaultError::NoPoolsAvailable)));
+}
+
+#[test]
+fn test_auto_compound_with_pools() {
+    let (env, admin, _share_token, client) = setup();
+    let user = Address::generate(&_env);
+    let caller = Address::generate(&_env);
+    let pool = Address::generate(&_env);
+
+    let pool_apys: Vec<PoolApy> = vec![
+        &env,
+        PoolApy {
+            pool: pool.clone(),
+            apy_bps: 800,
+            risk_score: 300,
+        },
+    ];
+
+    client.set_pool_apys(&admin, &pool_apys);
+    client.deposit(&user, &10_000_000, &0);
+
+    let rewards = client.auto_compound(&caller, &0);
+    assert!(rewards > 0);
+}
+
+#[test]
+fn test_get_yield_router_not_set() {
+    let (_env, _admin, _share_token, client) = setup();
+    let router = client.get_yield_router();
+    assert!(router.is_none());
+}
+
+#[test]
+fn test_set_yield_router() {
+    let (env, admin, _share_token, client) = setup();
+    let router = Address::generate(&env);
+
+    client.set_yield_router(&admin, &router);
+    let stored = client.get_yield_router();
+    assert_eq!(stored.unwrap(), router);
+}
+
+#[test]
+fn test_estimate_optimal_interval() {
+    let (_env, _admin, _share_token, client) = setup();
+    let interval = client.estimate_optimal_interval();
+    assert!(interval >= 3600);
+    assert!(interval <= 604800);
 }
