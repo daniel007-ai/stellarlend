@@ -52,6 +52,7 @@ members = [
   "contracts/yield-router", "contracts/shared-events",
   "contracts/yield-router",
   "contracts/dutch-auction",
+  "contracts/liquidation-integration",
   "contracts/debt-token",
   "contracts/shared-math",
   "contracts/shared-storage",

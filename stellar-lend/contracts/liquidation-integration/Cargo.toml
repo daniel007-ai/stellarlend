@@ -1,0 +1,18 @@
+[package]
+name = "stellarlend-liquidation-integration"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+stellarlend-dutch-auction = { path = "../dutch-auction" }
+stellarlend-lending-types = { path = "../lending-types" }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+
+[features]
+testutils = ["soroban-sdk/testutils"]

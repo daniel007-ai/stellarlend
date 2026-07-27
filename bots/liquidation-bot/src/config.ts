@@ -16,6 +16,10 @@ export interface BotConfig {
   wsUrl: string;
   apiBaseUrl: string;
   logLevel: string;
+  minDiscountBps: number;
+  bidStrategy: 'earliest_discount' | 'highest_premium' | 'fastest_fill';
+  maxAuctionBidAmount: number;
+  analyticsEnabled: boolean;
 }
 
 export function loadConfig(): BotConfig {
@@ -34,6 +38,10 @@ export function loadConfig(): BotConfig {
     wsUrl: process.env.WS_URL || 'ws://localhost:3000/api/ws/health-updates',
     apiBaseUrl: process.env.API_BASE_URL || 'http://localhost:3000/api',
     logLevel: process.env.LOG_LEVEL || 'info',
+    minDiscountBps: parseInt(process.env.MIN_DISCOUNT_BPS || '500', 10),
+    bidStrategy: (process.env.BID_STRATEGY || 'earliest_discount') as BotConfig['bidStrategy'],
+    maxAuctionBidAmount: parseInt(process.env.MAX_AUCTION_BID_AMOUNT || '1000000000', 10),
+    analyticsEnabled: process.env.ANALYTICS_ENABLED !== 'false',
   };
 }
 
